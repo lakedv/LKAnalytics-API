@@ -3,6 +3,7 @@ export class RawExcelRow {
   type: string;
   amount: number;
   label: string;
+  isSubtotal?: boolean;
 
   constructor(partial: Partial<RawExcelRow>) {
     Object.assign(this, partial);

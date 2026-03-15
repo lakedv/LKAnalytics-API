@@ -12,18 +12,15 @@ import {
   FileTypeValidator,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import { ExcelParserService } from '../services/excel-parser.service';
 import { ReportService } from '../services/report.service';
 import { GetReportByPeriodDto } from '../dtos/get-report-by-period.dto';
 import { ApiTags, ApiOperation } from '@nestjs/swagger';
+import { UploadResponseDto } from '../dtos/upload-response.dto';
 
 @ApiTags('Report')
 @Controller('report')
 export class ReportController {
-  constructor(
-    private readonly excelParserService: ExcelParserService,
-    private readonly reportService: ReportService,
-  ) {}
+  constructor(private readonly reportService: ReportService) {}
 
   @ApiOperation({ summary: 'Salud del Servidor.' })
   @Get('health')
@@ -77,13 +74,15 @@ export class ReportController {
       }),
     )
     file: Express.Multer.File,
-  ) {
+  ): Promise<UploadResponseDto> {
     if (!file.originalname.match(/\.(xls|xlsx)$/i)) {
       throw new BadRequestException(
         'La extension del archivo debe ser .xls o .xlsx',
       );
     }
 
-    return await this.reportService.processExcel(file);
+    const { report, warnings } = await this.reportService.processExcel(file);
+
+    return new UploadResponseDto(report, warnings);
   }
 }

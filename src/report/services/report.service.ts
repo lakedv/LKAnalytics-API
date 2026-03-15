@@ -1,4 +1,4 @@
-import { Injectable, Inject } from '@nestjs/common';
+import { Injectable, Inject, Logger } from '@nestjs/common';
 import {
   RawExcelRow,
   ReportRecord,
@@ -7,13 +7,19 @@ import {
 } from '../entities/report.entity';
 import { ReportRepository } from '../repositories/report.repository';
 import { ExcelParserService } from './excel-parser.service';
+import { UploadResponseDto } from '../dtos/upload-response.dto';
+import { ExcelValidatorService } from './excel.validator.service';
+import { ExcelWarning } from '../interfaces/excel-warning.interface';
 
 @Injectable()
 export class ReportService {
+  private readonly logger = new Logger(ReportService.name);
+
   constructor(
     @Inject(ReportRepository)
     private readonly reportRepository: ReportRepository,
     private readonly excelParserService: ExcelParserService,
+    private readonly excelValidatorService: ExcelValidatorService,
   ) {}
 
   async generateReport(rows: RawExcelRow[]): Promise<FinalReport> {
@@ -54,6 +60,7 @@ export class ReportService {
           label: row.label,
           amount: 0,
         });
+
         typeGroup.records.push(record);
       }
 
@@ -72,10 +79,28 @@ export class ReportService {
     return finalReport;
   }
 
-  async processExcel(file: Express.Multer.File): Promise<FinalReport> {
-    const rows: RawExcelRow[] = this.excelParserService.parse(file.buffer);
+  async processExcel(file: Express.Multer.File): Promise<UploadResponseDto> {
+    const parseResult = this.excelParserService.parse(file.buffer);
 
-    return this.generateReport(rows);
+    const rows = parseResult.rows;
+    const parserWarnings: ExcelWarning[] = parseResult.warnings;
+
+    const validationWarnings: ExcelWarning[] =
+      this.excelValidatorService.validate(rows);
+
+    const warnings: ExcelWarning[] = [...parserWarnings, ...validationWarnings];
+
+    if (warnings.length > 0) {
+      warnings.forEach((warning) => {
+        this.logger.warn(
+          `[Excel Warning] ${warning.type} | Period: ${warning.period} | Category: ${warning.category}`,
+        );
+      });
+    }
+
+    const report = await this.generateReport(rows);
+
+    return new UploadResponseDto(report, warnings);
   }
 
   async getAllReports(): Promise<FinalReport[]> {
@@ -85,7 +110,9 @@ export class ReportService {
   async getReportByPeriod(period: string): Promise<FinalReport | null> {
     const reports = await this.reportRepository.findAll();
 
-    if (!reports.length) return null;
+    if (!reports.length) {
+      return null;
+    }
 
     const latestReport = reports[reports.length - 1];
 

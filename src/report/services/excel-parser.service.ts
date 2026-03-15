@@ -1,110 +1,215 @@
 import { Injectable, BadRequestException } from '@nestjs/common';
 import * as XLSX from 'xlsx';
 import { RawExcelRow } from '../entities/report.entity';
+import { ExcelWarning } from '../interfaces/excel-warning.interface';
 
 @Injectable()
 export class ExcelParserService {
-  parse(fileBuffer: Buffer): RawExcelRow[] {
+  parse(fileBuffer: Buffer): { rows: RawExcelRow[]; warnings: ExcelWarning[] } {
     if (!fileBuffer || fileBuffer.length === 0) {
       throw new BadRequestException('El archivo está vacío o corrupto');
     }
 
-    const workbook = XLSX.read(fileBuffer, { type: 'buffer' });
+    const workbook = XLSX.read(fileBuffer, {
+      type: 'buffer',
+      cellFormula: true,
+    });
 
     const sheetName = workbook.SheetNames[0];
-    if (!sheetName) {
-      throw new BadRequestException('El archivo no contiene hojas válidas');
-    }
-
     const worksheet = workbook.Sheets[sheetName];
 
-    const rawData: Record<string, unknown>[] = XLSX.utils.sheet_to_json(
-      worksheet,
-      {
-        defval: null,
-        raw: false,
-      },
-    );
+    const rows: any[][] = XLSX.utils.sheet_to_json(worksheet, {
+      header: 1,
+      defval: null,
+      raw: false,
+    });
 
-    if (!rawData.length) {
+    if (!rows.length) {
       throw new BadRequestException('El Excel no contiene datos');
     }
 
-    const firstRow = rawData[0];
-    const headers = Object.keys(firstRow).map((h) => h.toLowerCase().trim());
+    const resultados: RawExcelRow[] = [];
+    const warnings: ExcelWarning[] = [];
 
-    const keys = this.resolveKeys(headers);
+    let categorias: string[] = [];
+    let currentPeriod = '';
+    let headerRowIndex = -1;
 
-    const rows: RawExcelRow[] = [];
+    const categoryStartIndex = 2;
 
-    for (const row of rawData) {
-      const normalizedRow = Object.keys(row).reduce<Record<string, unknown>>(
-        (acc, key) => {
-          acc[key.toLowerCase().trim()] = row[key];
-          return acc;
-        },
-        {},
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+
+      if (!row) continue;
+
+      const normalizedRow = row.map((c) =>
+        this.normalizeText(this.toSafeString(c)),
       );
 
-      const parsedRow = new RawExcelRow({
-        period: this.toSafeString(normalizedRow[keys.period], ''),
+      const hasPeriod = normalizedRow.some((c) => c.includes('PERIOD'));
+      const hasConcept = normalizedRow.some((c) => c.includes('CONCEPT'));
 
-        type: this.toSafeString(normalizedRow[keys.type], ''),
-        amount: this.toSafeNumber(normalizedRow[keys.amount]),
-        label: this.toSafeString(normalizedRow[keys.label], ''),
-      });
-
-      if (!parsedRow.period || !parsedRow.type) continue;
-      if (parsedRow.amount === 0) continue;
-
-      rows.push(parsedRow);
+      if (hasPeriod && hasConcept) {
+        headerRowIndex = i;
+        break;
+      }
     }
 
-    if (!rows.length) {
-      throw new BadRequestException('El archivo no contiene filas válidas');
-    }
-
-    return rows;
-  }
-
-  private resolveKeys(headers: string[]) {
-    const findKey = (aliases: string[]) =>
-      headers.find((h) => aliases.some((a) => h.includes(a)));
-
-    const period = findKey(['period', 'periodo']);
-    const type = findKey(['type', 'tipo']);
-    const amount = findKey(['amount', 'monto', 'importe']);
-    const label = findKey(['detalle', 'concept', 'label']);
-
-    if (!period || !type || !amount) {
+    if (headerRowIndex === -1) {
       throw new BadRequestException(
-        'El archivo debe contener columnas de periodo, tipo y monto',
+        'No se encontró la fila de encabezado (Period / Concept)',
+      );
+    }
+
+    const headerRow = rows[headerRowIndex];
+
+    categorias = headerRow
+      .slice(categoryStartIndex)
+      .map((c) => this.toSafeString(c))
+      .filter((c) => c !== '');
+
+    if (categorias.length === 0) {
+      throw new BadRequestException(
+        'No se detectaron columnas de categorías en el Excel',
+      );
+    }
+
+    for (let i = headerRowIndex + 1; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row) continue;
+
+      const col0 = this.toSafeString(row[0]);
+      const col1 = this.toSafeString(row[1]);
+
+      if (col0) {
+        currentPeriod = col0;
+      }
+
+      if (!currentPeriod) continue;
+      if (!col1) continue;
+
+      if (this.isSubtotalLabel(col1)) {
+        for (
+          let col = categoryStartIndex;
+          col < categoryStartIndex + categorias.length;
+          col++
+        ) {
+          const categoria = categorias[col - categoryStartIndex];
+
+          const subtotalExcel = this.toSafeNumber(row[col]);
+
+          const sumaCalculada = resultados
+            .filter((r) => r.period === currentPeriod && r.label === categoria)
+            .reduce((acc, r) => Number((acc + r.amount).toFixed(2)), 0);
+
+          const diferencia = Number((subtotalExcel - sumaCalculada).toFixed(2));
+
+          const cellAddress = XLSX.utils.encode_cell({ r: i, c: col });
+          const cell = worksheet[cellAddress] as XLSX.CellObject | undefined;
+
+          if (cell?.f) {
+            warnings.push({
+              type: 'FORMULA_DETECTED',
+              period: currentPeriod,
+              category: categoria,
+              formula: String(cell.f),
+            });
+
+            const formulaCells = String(cell.f).match(/[A-Z]+\d+/g) || [];
+
+            if (formulaCells.length <= 2) {
+              warnings.push({
+                type: 'FORMULA_SUSPECTED_RANGE',
+                period: currentPeriod,
+                category: categoria,
+                formula: String(cell.f),
+              });
+            }
+          }
+
+          if (Math.abs(diferencia) > 1) {
+            warnings.push({
+              type: 'TOTAL_MISMATCH',
+              period: currentPeriod,
+              category: categoria,
+              subtotalExcel,
+              subtotalCalculated: sumaCalculada,
+              difference: diferencia,
+            });
+          }
+        }
+
+        continue;
+      }
+
+      const tipo = col1;
+
+      for (
+        let col = categoryStartIndex;
+        col < categoryStartIndex + categorias.length;
+        col++
+      ) {
+        const categoria = categorias[col - categoryStartIndex];
+        const monto = this.toSafeNumber(row[col]);
+
+        if (monto === 0) continue;
+
+        resultados.push(
+          new RawExcelRow({
+            period: currentPeriod,
+            type: tipo,
+            label: categoria,
+            amount: monto,
+            isSubtotal: false,
+          }),
+        );
+      }
+    }
+
+    if (!resultados.length) {
+      throw new BadRequestException(
+        'El Excel no contiene filas válidas para procesar',
       );
     }
 
     return {
-      period,
-      type,
-      amount,
-      label: label ?? '',
+      rows: resultados,
+      warnings,
     };
   }
 
-  private toSafeString(value: unknown, fallback: string): string {
-    return typeof value === 'string' && value.trim() !== ''
-      ? value.trim()
-      : fallback;
+  private normalizeText(text: string): string {
+    return text.toUpperCase().trim().replace(/\s+/g, ' ');
+  }
+
+  private toSafeString(value: unknown): string {
+    if (typeof value === 'string') return value.trim();
+    if (typeof value === 'number') return String(value);
+    return '';
   }
 
   private toSafeNumber(value: unknown): number {
     if (typeof value === 'number') return value;
 
     if (typeof value === 'string') {
-      const cleaned = value.replace(/\./g, '').replace(',', '.');
+      const v = value.trim();
+
+      if (v === '-' || v === '') return 0;
+
+      const cleaned = v.replace(/,/g, '');
       const parsed = Number(cleaned);
+
       return isNaN(parsed) ? 0 : parsed;
     }
 
     return 0;
+  }
+
+  private isSubtotalLabel(label: string): boolean {
+    const normalized = this.normalizeText(label);
+
+    const subtotalKeywords = ['TOTAL', 'SUBTOTAL', 'SUMA', 'TOTAL GENERAL'];
+
+    return subtotalKeywords.some((keyword) => normalized.includes(keyword));
   }
 }
